@@ -31,6 +31,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <sys/uio.h>
 #include <ucontext.h>
 
 #include <xbox/xboxrecomp.h>
@@ -91,6 +92,15 @@ static int load_file(const char *path, void **out, size_t *out_size)
  * signal handler and hands it each fault first (xbox_PosixMmioFault). What is
  * left is a real crash: report the host PC, the lifted function it is in
  * (sub_XXXXXXXX names the guest function) and the guest registers. */
+/* a frame record {fp, lr} read without faulting: a bad address is an error
+ * of process_vm_readv, not a SIGSEGV (frame-pointer walks of threads that
+ * keep no frame records -- ART's -- or whose return addresses are signed) */
+static int safe_frame(uintptr_t fp, uintptr_t out[2])
+{
+    struct iovec lv = { out, 2 * sizeof(uintptr_t) }, rv = { (void *)fp, 2 * sizeof(uintptr_t) };
+    return syscall(SYS_process_vm_readv, getpid(), &lv, 1, &rv, 1, 0) == (long)(2 * sizeof(uintptr_t));
+}
+
 static void crash_sym(const char *tag, void *pc)
 {
     Dl_info di;
@@ -390,8 +400,9 @@ unwind:
         uintptr_t fp = uc->uc_mcontext.regs[29];
         uintptr_t lo = uc->uc_mcontext.sp, hi = lo + 2 * 1024 * 1024;
         for (int i = 0; i < 12 && fp && !(fp & 7) && fp >= lo && fp + 16 <= hi; i++) {
-            uintptr_t *f = (uintptr_t *)fp;
-            crash_sym("  ", (void *)f[1]);
+            uintptr_t f[2];
+            if (!safe_frame(fp, f)) break;
+            crash_sym("  ", (void *)(f[1] & 0x0000FFFFFFFFFFFFull));
             if (f[0] <= fp || f[0] - fp > 256 * 1024) break;
             fp = f[0];
         }
@@ -443,14 +454,26 @@ static void dump_stack_here(void *ucv)
     }
 unwind:
 #if defined(__aarch64__)
-    crash_sym("pc", (void *)uc->uc_mcontext.pc);
-    crash_sym("lr", (void *)uc->uc_mcontext.regs[30]);
-    uintptr_t fp = uc->uc_mcontext.regs[29];
+    /* Every read through the frame chain goes through process_vm_readv: a
+     * bad address is an error there, not a SIGSEGV. ART's threads keep no
+     * frame records (x29 is any value in managed code), and on ARMv9 phones
+     * (Snapdragon 8 Gen 2, Android 13) return addresses are signed (PAC):
+     * walking them with plain loads crashed the game at its first slow
+     * boot (the hang watchdog dumps every thread). The PAC bits are
+     * stripped before naming an address. */
+    crash_sym("pc", (void *)(uc->uc_mcontext.pc & 0x0000FFFFFFFFFFFFull));
+    crash_sym("lr", (void *)(uc->uc_mcontext.regs[30] & 0x0000FFFFFFFFFFFFull));
+    uintptr_t fp = uc->uc_mcontext.regs[29] & 0x0000FFFFFFFFFFFFull;
+    uintptr_t sp = uc->uc_mcontext.sp;
     for (int i = 0; i < 24 && fp && !(fp & 7); i++) {
-        uintptr_t *f = (uintptr_t *)fp;
-        crash_sym("  ", (void *)f[1]);
-        if (f[0] <= fp) break;
-        fp = f[0];
+        if (fp < sp || fp - sp > (8u << 20)) break;   /* not this thread's stack */
+        uintptr_t f[2];
+        struct iovec lv = { f, sizeof f }, rv = { (void *)fp, sizeof f };
+        if (syscall(SYS_process_vm_readv, getpid(), &lv, 1, &rv, 1, 0) != (long)sizeof f) break;
+        crash_sym("  ", (void *)(f[1] & 0x0000FFFFFFFFFFFFull));
+        uintptr_t next = f[0] & 0x0000FFFFFFFFFFFFull;
+        if (next <= fp) break;
+        fp = next;
     }
 #else
     (void)uc;
@@ -916,6 +939,15 @@ static void *dump_all_threads(void *arg)
         snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)tid);
         FILE *f = fopen(path, "r");
         if (f) { if (fgets(name, sizeof name, f)) name[strcspn(name, "\n")] = 0; fclose(f); }
+        /* not the runtime's own threads (GC, JIT, binder, debugger): they
+         * keep no frame records and are not ours to interrupt */
+        static const char *const skip[] = { "HeapTaskDaemon", "Signal Catcher", "perfetto_hprof",
+            "ADB-JDWP", "Jit thread pool", "ReferenceQueueD", "FinalizerDaemon", "FinalizerWatchd",
+            "Profile Saver", "binder:", "HwBinder:", "hwuiTask", "RenderThread", "InsetsAnimation",
+            "queued-work", "FileObserver", "Thread-JVMTI", NULL };
+        int sk = 0;
+        for (int i = 0; skip[i] && !sk; i++) sk = !strncmp(name, skip[i], strlen(skip[i]));
+        if (sk) continue;
         fprintf(stderr, "[STACK] --- tid %d \"%s\"\n", (int)tid, name);
         syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
         usleep(30000);
@@ -1035,8 +1067,9 @@ static void prof_handler(int sig, siginfo_t *si, void *ucv)
     uintptr_t sp = uc->uc_mcontext.sp;
     /* only a frame pointer inside this thread's stack is followed: leaf
      * code in system libraries keeps other values in x29 */
-    s_prof[i].fp1 = (fp && !(fp & 7) && fp >= sp && fp - sp < 0x100000)
-                    ? (void *)((uintptr_t *)fp)[1] : NULL;
+    uintptr_t fr0[2];
+    s_prof[i].fp1 = (fp && !(fp & 7) && fp >= sp && fp - sp < 0x100000 && safe_frame(fp, fr0))
+                    ? (void *)(fr0[1] & 0x0000FFFFFFFFFFFFull) : NULL;
     /* the whole frame-pointer chain, for inclusive (call-tree) costs */
     {
         int k = 0;
@@ -1044,8 +1077,10 @@ static void prof_handler(int sig, siginfo_t *si, void *ucv)
         s_prof[i].st[k++] = (uintptr_t)s_prof[i].lr;
         uintptr_t f = fp, lim = sp + 0x100000;
         while (k < PROF_STK && f && !(f & 7) && f >= sp && f < lim) {
-            uintptr_t ra = ((uintptr_t *)f)[1];
-            uintptr_t nf = ((uintptr_t *)f)[0];
+            uintptr_t fr[2];
+            if (!safe_frame(f, fr)) break;
+            uintptr_t ra = fr[1] & 0x0000FFFFFFFFFFFFull;
+            uintptr_t nf = fr[0];
             if (ra) s_prof[i].st[k++] = ra;
             if (nf <= f) break;
             f = nf;
@@ -1630,7 +1665,9 @@ static void lp_handler(int sig, siginfo_t *si, void *ucv)
     s_lp[i][k++] = uc->uc_mcontext.regs[30];
     uintptr_t f = uc->uc_mcontext.regs[29], sp = uc->uc_mcontext.sp, lim = sp + 0x400000;
     while (k < LP_DEPTH && f && !(f & 7) && f >= sp && f < lim) {
-        uintptr_t ra = ((uintptr_t *)f)[1], nf = ((uintptr_t *)f)[0];
+        uintptr_t fr[2];
+        if (!safe_frame(f, fr)) break;
+        uintptr_t ra = fr[1] & 0x0000FFFFFFFFFFFFull, nf = fr[0];
         if (ra) s_lp[i][k++] = ra;
         if (nf <= f) break;
         f = nf;
